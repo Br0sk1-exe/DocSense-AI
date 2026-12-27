@@ -22,3 +22,8 @@ Output/*
 !Output/.gitkeep
 # Sample PDFs
 Data/*.pdf
+Data/*.db
+Data/chroma_db/
+# Temporary files
+*.tmp
+*.log
