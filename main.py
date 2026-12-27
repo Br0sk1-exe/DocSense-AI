@@ -1,21 +1,11 @@
 
+import sys
+
 from App.document_loader import extract_text_by_page
-from App.Chunker import chunk_pages
-
-from App.embedder import (
-    load_embedding_model,
-    embed_chunks,
-    embed_query
-)
-
+from App.embedder import load_embedding_model, embed_query
+from App.ingestion import ingest_document
 from App.retriever import exact_search
-from App.document_manager import generate_document_id
-
-from App.vector_store import (
-    initialize_vector_store,
-    add_chunks_to_vector_store,
-    query_chunks
-)
+from App.vector_store import initialize_vector_store, query_chunks
 
 from App.retrieval_evaluation import (
     recall_at_k,
@@ -89,21 +79,22 @@ def main():
     print(f"Maximum sequence length: {model.max_seq_length}")
 
     # --------------------------------------------------
-    # 3. GENERATE TOKEN-AWARE CHUNKS
+    # 3. INDEX THE PDF (REUSED IF ALREADY STORED)
     # --------------------------------------------------
 
-    chunks = chunk_pages(
+    _client, collection = initialize_vector_store()
+
+    document_id, chunks, embeddings, reused = ingest_document(
+        pdf_path,
         pages,
-        max_words=200,
-        overlap_words=30,
-        tokenizer=model.tokenizer,
-        max_tokens=model.max_seq_length
+        model,
+        collection,
+        reindex="--reindex" in sys.argv
     )
 
-    if not chunks:
-        raise ValueError("No chunks were generated from the PDF.")
-
-    print(f"Generated {len(chunks)} chunks.")
+    print(
+        f"{'Reused' if reused else 'Indexed'} {len(chunks)} chunks."
+    )
 
     # --------------------------------------------------
     # 4. INSPECT GENERATED CHUNKS
@@ -158,24 +149,7 @@ def main():
             "Some chunks exceed the embedding model's token limit."
         )
 
-    # --------------------------------------------------
-    # 6. GENERATE DOCUMENT EMBEDDINGS
-    # --------------------------------------------------
-
-    valid_chunks, embeddings = embed_chunks(chunks, model)
-
-    if not valid_chunks:
-        raise ValueError("No valid chunks were available for embedding.")
-
-    if embeddings is None or len(embeddings) == 0:
-        raise ValueError("Embedding generation returned no embeddings.")
-
-    if len(valid_chunks) != len(embeddings):
-        raise ValueError(
-            "Embedding count does not match the number of valid chunks."
-        )
-
-    print(f"\nGenerated embeddings: {embeddings.shape}")
+    valid_chunks = chunks
 
     # --------------------------------------------------
     # 7. VALIDATE EVALUATION LABELS
@@ -200,33 +174,6 @@ def main():
                 f"Query {index + 1} references unavailable chunk IDs: "
                 f"{sorted(missing_ids)}"
             )
-
-    # --------------------------------------------------
-    # 8. INITIALIZE CHROMADB
-    # --------------------------------------------------
-
-    _client, collection = initialize_vector_store()
-
-    # --------------------------------------------------
-    # 9. GENERATE DOCUMENT ID AND STORE CHUNKS
-    # --------------------------------------------------
-
-    document_id = generate_document_id()
-
-    stored_count = add_chunks_to_vector_store(
-        collection,
-        valid_chunks,
-        embeddings,
-        document_id
-    )
-
-    if stored_count != len(valid_chunks):
-        raise ValueError(
-            f"Expected to store {len(valid_chunks)} chunks, "
-            f"but stored {stored_count}."
-        )
-
-    print(f"Stored {stored_count} chunks in ChromaDB.")
 
     # --------------------------------------------------
     # 10. INITIALIZE EVALUATION STORAGE

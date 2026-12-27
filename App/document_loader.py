@@ -96,6 +96,7 @@ def extract_text_by_page(pdf_path):
                     "page_number": page_number,
                     "text": text,
                     "has_text": bool(text.strip()),
+                    "height": page.rect.height,
                     "blocks": blocks
                 }
 

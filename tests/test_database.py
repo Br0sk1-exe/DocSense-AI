@@ -1,8 +1,6 @@
 import sqlite3
-from unittest import result
 
 import pytest
-from tomlkit import document
 
 from App.database import get_document_by_id, initialize_database,update_document_status,update_document_metadata,delete_document_record
 
@@ -296,7 +294,7 @@ def test_update_document_status_invalid_status(
     with pytest.raises(ValueError, match="Invalid status"):
         update_document_status("UUID_A", "banana")
 
-def test_update_document_status_invalid_status(
+def test_update_document_status_rejects_unknown_value(
     tmp_path, monkeypatch
 ):
     db_path = tmp_path / "documents.db"

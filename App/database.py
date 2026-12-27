@@ -1,6 +1,9 @@
+
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
+
+
 VALID_STATUSES = {
     "processing",
     "ready",
@@ -12,10 +15,7 @@ DATABASE_PATH = Path("Data/documents.db")
 
 
 def initialize_database():
-    """
-    Initialize the SQLite database and create the documents table
-    if it does not already exist.
-    """
+    """Create the documents table if it does not exist."""
 
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -40,6 +40,7 @@ def initialize_database():
     finally:
         connection.close()
 
+
 def register_document(
     document_id,
     file_name,
@@ -49,15 +50,13 @@ def register_document(
     total_chunks=None,
     status="processing"
 ):
-    """
-    Register a new document in the SQLite database.
-    """
+    """Register a new document in SQLite."""
 
     if status not in VALID_STATUSES:
         raise ValueError(
-        f"Invalid status: {status}. "
-        f"Allowed statuses: {VALID_STATUSES}"
-    )
+            f"Invalid status: {status}. "
+            f"Allowed statuses: {VALID_STATUSES}"
+        )
 
     created_at = datetime.now(timezone.utc).isoformat()
 
@@ -92,13 +91,9 @@ def register_document(
     finally:
         connection.close()
 
-def get_document_by_hash(file_hash):
-    """
-    Retrieve a document record using its SHA-256 hash.
 
-    Returns the document record as a dictionary
-    if found, otherwise returns None.
-    """
+def get_document_by_hash(file_hash):
+    """Retrieve a document using its SHA-256 hash."""
 
     connection = sqlite3.connect(DATABASE_PATH)
 
@@ -116,21 +111,14 @@ def get_document_by_hash(file_hash):
 
         result = cursor.fetchone()
 
-        if result is None:
-            return None
-
-        return dict(result)
+        return dict(result) if result is not None else None
 
     finally:
         connection.close()
 
-def get_document_by_id(document_id):
-    """
-    Retrieve a document record using its ID.
 
-    Returns the document record as a dictionary
-    if found, otherwise returns None.
-    """
+def get_document_by_id(document_id):
+    """Retrieve a document using its document ID."""
 
     connection = sqlite3.connect(DATABASE_PATH)
 
@@ -148,21 +136,14 @@ def get_document_by_id(document_id):
 
         result = cursor.fetchone()
 
-        if result is None:
-            return None
-
-        return dict(result)
+        return dict(result) if result is not None else None
 
     finally:
         connection.close()
 
-def update_document_status(document_id, status):
-    """
-    Update the status of an existing document.
 
-    Returns True if a document was updated,
-    otherwise returns False.
-    """
+def update_document_status(document_id, status):
+    """Update document status. Returns whether a row was updated."""
 
     if status not in VALID_STATUSES:
         raise ValueError(
@@ -187,19 +168,15 @@ def update_document_status(document_id, status):
         return cursor.rowcount > 0
 
     finally:
-        connection.close()   
+        connection.close()
+
 
 def update_document_metadata(
     document_id,
     total_pages,
     total_chunks
 ):
-    """
-    Update the page count and chunk count of a document.
-
-    Returns True if a document was updated,
-    otherwise returns False.
-    """
+    """Update page and chunk counts for a document."""
 
     if (
         not isinstance(total_pages, int)
@@ -239,13 +216,133 @@ def update_document_metadata(
     finally:
         connection.close()
 
-def delete_document_record(document_id):
-    """
-    Delete a document record from the SQLite database.
 
-    Returns True if a document was deleted,
-    otherwise returns False.
+def finalize_document(
+    document_id,
+    total_pages,
+    total_chunks
+):
     """
+    Atomically update document metadata and mark it ready.
+
+    Returns True if the document was updated.
+    """
+
+    if (
+        not isinstance(total_pages, int)
+        or isinstance(total_pages, bool)
+    ):
+        raise TypeError("total_pages must be an integer.")
+
+    if (
+        not isinstance(total_chunks, int)
+        or isinstance(total_chunks, bool)
+    ):
+        raise TypeError("total_chunks must be an integer.")
+
+    if total_pages <= 0:
+        raise ValueError("total_pages must be greater than zero.")
+
+    if total_chunks <= 0:
+        raise ValueError("total_chunks must be greater than zero.")
+
+    connection = sqlite3.connect(DATABASE_PATH)
+
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE documents
+            SET total_pages = ?,
+                total_chunks = ?,
+                status = 'ready'
+            WHERE document_id = ?
+            """,
+            (total_pages, total_chunks, document_id)
+        )
+
+        connection.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        connection.close()
+
+
+def switch_document_version(
+    old_document_id,
+    new_document_id,
+    total_pages,
+    total_chunks
+):
+    """
+    Atomically switch an existing document record to a newly
+    indexed ChromaDB version.
+
+    The original file hash, filename and file path are preserved.
+
+    Returns True if the document record was updated.
+    """
+
+    if not isinstance(old_document_id, str):
+        raise TypeError("old_document_id must be a string.")
+
+    if not isinstance(new_document_id, str):
+        raise TypeError("new_document_id must be a string.")
+
+    if not old_document_id.strip() or not new_document_id.strip():
+        raise ValueError("Document IDs cannot be empty.")
+
+    if old_document_id == new_document_id:
+        raise ValueError("New document ID must be different.")
+
+    if (
+        not isinstance(total_pages, int)
+        or isinstance(total_pages, bool)
+    ):
+        raise TypeError("total_pages must be an integer.")
+
+    if (
+        not isinstance(total_chunks, int)
+        or isinstance(total_chunks, bool)
+    ):
+        raise TypeError("total_chunks must be an integer.")
+
+    if total_pages <= 0:
+        raise ValueError("total_pages must be greater than zero.")
+
+    if total_chunks <= 0:
+        raise ValueError("total_chunks must be greater than zero.")
+
+    connection = sqlite3.connect(DATABASE_PATH)
+
+    try:
+        cursor = connection.execute(
+            """
+            UPDATE documents
+            SET document_id = ?,
+                total_pages = ?,
+                total_chunks = ?,
+                status = 'ready'
+            WHERE document_id = ?
+            """,
+            (
+                new_document_id,
+                total_pages,
+                total_chunks,
+                old_document_id
+            )
+        )
+
+        connection.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        connection.close()
+
+
+def delete_document_record(document_id):
+    """Delete a document record. Returns whether a row was deleted."""
 
     connection = sqlite3.connect(DATABASE_PATH)
 

@@ -24,8 +24,22 @@ def count_words(text):
     return len(text.split())
 
 
+def _join_hyphenated(match):
+    left, right, next_hyphen = match.groups()
+
+    # "state-of-\nthe-art" is a compound word: keep the hyphen.
+    if "-" in left or next_hyphen:
+        return f"{left}-{right}{next_hyphen}"
+
+    return left + right
+
+
 def clean_paragraph(text):
-    text = re.sub(r"(?<=[a-z])-\n(?=[a-z])", "", text)
+    text = re.sub(
+        r"([A-Za-z]+(?:-[A-Za-z]+)*)-\n([a-z]+)(-?)",
+        _join_hyphenated,
+        text
+    )
     text = re.sub(r"\s*\n\s*", " ", text)
     return re.sub(r"[ \t]+", " ", text).strip()
 
@@ -51,16 +65,25 @@ def get_heading_level(text, spans=None, body_font_size=None):
     if spans is None:
         return match.group(1).count(".") + 1
 
-    is_bold = any(
+    visible = [
+        span for span in spans
+        if span.get("text", "x").strip()
+    ]
+
+    if not visible:
+        return None
+
+    # The whole line must be styled, not just one word.
+    is_bold = all(
         span["flags"] & 16
-        for span in spans
+        for span in visible
     )
 
     is_larger = (
         body_font_size is not None
-        and any(
+        and all(
             span["size"] >= body_font_size * 1.15
-            for span in spans
+            for span in visible
         )
     )
 
@@ -89,14 +112,10 @@ def get_body_font_size(blocks):
 
 def detect_column_split(blocks):
     """
-    Detect a consistent vertical gutter between two columns.
+    Find a vertical gutter between two text columns.
 
-    Conservative heuristic:
-    - Requires at least two blocks per column.
-    - Requires a meaningful horizontal gap.
-    - Rejects splits that leave very uneven column populations.
-
-    Returns the x-coordinate of the split, or None.
+    Full-width blocks (titles, wide figures' captions) are ignored
+    while searching. Returns the x-coordinate of the split, or None.
     """
 
     valid_blocks = [
@@ -107,71 +126,61 @@ def detect_column_split(blocks):
     if len(valid_blocks) < 4:
         return None
 
-    min_x = min(block["bbox"][0] for block in valid_blocks)
-    max_x = max(block["bbox"][2] for block in valid_blocks)
-
-    content_width = max_x - min_x
+    content_width = (
+        max(block["bbox"][2] for block in valid_blocks)
+        - min(block["bbox"][0] for block in valid_blocks)
+    )
 
     if content_width <= 0:
         return None
 
-    sorted_blocks = sorted(
-        valid_blocks,
+    narrow = sorted(
+        (
+            block for block in valid_blocks
+            if block["bbox"][2] - block["bbox"][0] <= 0.6 * content_width
+        ),
         key=lambda block: block["bbox"][0]
     )
 
-    candidates = []
+    min_gap = max(8, 0.015 * content_width)
+    best = None
 
-    for i in range(len(sorted_blocks) - 1):
+    for i in range(2, len(narrow) - 1):
 
-        left_edge = sorted_blocks[i]["bbox"][2]
-        right_edge = sorted_blocks[i + 1]["bbox"][0]
+        left, right = narrow[:i], narrow[i:]
 
+        left_edge = max(block["bbox"][2] for block in left)
+        right_edge = right[0]["bbox"][0]
         gap = right_edge - left_edge
 
-        if gap < content_width * 0.10:
+        if gap < min_gap:
             continue
 
-        split_x = (left_edge + right_edge) / 2
-
-        left_blocks = [
-            block for block in valid_blocks
-            if block["bbox"][2] <= split_x
-        ]
-
-        right_blocks = [
-            block for block in valid_blocks
-            if block["bbox"][0] >= split_x
-        ]
-
-        if len(left_blocks) < 2 or len(right_blocks) < 2:
+        if min(len(left), len(right)) / max(len(left), len(right)) < 0.4:
             continue
 
-        smaller_count = min(len(left_blocks), len(right_blocks))
-        larger_count = max(len(left_blocks), len(right_blocks))
-
-        if smaller_count / larger_count < 0.4:
+        # Narrow cells usually mean a table, not text columns.
+        if any(
+            median(b["bbox"][2] - b["bbox"][0] for b in side)
+            < 0.25 * content_width
+            for side in (left, right)
+        ):
             continue
 
-        # Ensure the columns are spatially separated.
-        left_max = max(block["bbox"][2] for block in left_blocks)
-        right_min = min(block["bbox"][0] for block in right_blocks)
-
-        if right_min <= left_max:
+        # Real columns sit side by side vertically.
+        if (
+            max(b["bbox"][1] for b in (left[0], right[0])) >
+            min(
+                max(b["bbox"][3] for b in left),
+                max(b["bbox"][3] for b in right)
+            )
+        ):
             continue
 
-        candidates.append({
-            "split_x": split_x,
-            "gap": gap
-        })
+        if best is None or gap > best[0]:
+            best = (gap, (left_edge + right_edge) / 2)
 
-    if not candidates:
-        return None
-
-    return max(
-        candidates,
-        key=lambda candidate: candidate["gap"]
-    )["split_x"]
+    return best[1] if best else None
 
 
 def get_page_blocks(page):
@@ -279,9 +288,44 @@ def get_page_blocks(page):
     return result
 
 
-def block_signature(text):
-    text = " ".join(text.split())
-    return text.lower()
+MARGIN_RATIO = 0.1
+
+
+def is_in_margin(block, page_height):
+    _, y0, _, y1 = block["bbox"]
+
+    return (
+        y1 <= page_height * MARGIN_RATIO
+        or y0 >= page_height * (1 - MARGIN_RATIO)
+    )
+
+
+def block_signature(text, ignore_digits=False):
+    text = " ".join(text.split()).lower()
+
+    if ignore_digits:
+        text = re.sub(r"\d+", "#", text)
+
+    return text
+
+
+def removal_signature(block, page):
+    """
+    Signature used to spot repeated headers and footers.
+
+    With a known page height, only margin blocks qualify and digits
+    are ignored. Without it, only exact repeats qualify.
+    """
+
+    height = page.get("height")
+
+    if height is None:
+        return block_signature(block["text"])
+
+    if not is_in_margin(block, height):
+        return None
+
+    return block_signature(block["text"], ignore_digits=True)
 
 
 def count_embedding_tokens(text, section_name, tokenizer):
@@ -331,10 +375,11 @@ def remove_repeated_blocks(pages, max_block_words=15):
         blocks_by_page[page["page_number"]] = blocks
 
         signatures = {
-            block_signature(block["text"])
+            removal_signature(block, page)
             for block in blocks
             if count_words(block["text"]) <= max_block_words
         }
+        signatures.discard(None)
 
         counts.update(signatures)
 
@@ -365,7 +410,7 @@ def remove_repeated_blocks(pages, max_block_words=15):
             ):
                 continue
 
-            if block_signature(text) in repeated:
+            if removal_signature(block, page) in repeated:
                 continue
 
             kept_blocks.append(block)
@@ -553,6 +598,15 @@ def group_by_sections(paragraphs):
             current["paragraphs"].append(paragraph)
             continue
 
+        # A heading with no body and no subsection would be lost,
+        # so index its title as text.
+        if (
+            heading_stack
+            and not current["paragraphs"]
+            and level <= heading_stack[-1][0]
+        ):
+            current["paragraphs"].append(current["heading"])
+
         if current["paragraphs"] or current["section"] != "General":
             sections.append(current)
 
@@ -570,8 +624,12 @@ def group_by_sections(paragraphs):
             "section": " > ".join(
                 title for _, title in heading_stack
             ),
-            "paragraphs": []
+            "paragraphs": [],
+            "heading": paragraph
         }
+
+    if heading_stack and not current["paragraphs"]:
+        current["paragraphs"].append(current["heading"])
 
     if current["paragraphs"] or current["section"] != "General":
         sections.append(current)

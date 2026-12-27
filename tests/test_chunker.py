@@ -4,8 +4,13 @@ from App.Chunker import (
     extract_paragraphs_with_pages,
     split_long_paragraph,
     get_overlap_with_pages,
-    create_chunks, get_page_blocks,
-    detect_column_split
+    create_chunks,
+    get_page_blocks,
+    detect_column_split,
+    clean_paragraph,
+    get_heading_level,
+    group_by_sections,
+    remove_repeated_blocks,
 )
 
 
@@ -352,3 +357,67 @@ def test_unreliable_gutter_uses_single_column_fallback():
         "Lower left",
         "Lower right",
     ]
+
+
+def _block(text, x0, y0, x1, y1):
+    return {"text": text, "bbox": (x0, y0, x1, y1)}
+
+
+def test_narrow_gutter_with_full_width_title():
+    blocks = [
+        _block("L1", 50, 100, 290, 140), _block("R1", 310, 100, 550, 140),
+        _block("L2", 50, 200, 290, 240), _block("R2", 310, 200, 550, 240),
+        _block("TITLE", 50, 40, 550, 60),
+    ]
+
+    result = get_page_blocks({"blocks": blocks})
+
+    assert [b["text"] for b in result] == ["TITLE", "L1", "L2", "R1", "R2"]
+
+
+def test_removes_numbered_margin_headers_but_keeps_body_headings():
+    pages = [
+        {
+            "page_number": n,
+            "has_text": True,
+            "height": 800,
+            "blocks": [
+                _block(f"ML Notes | {n}", 50, 10, 500, 30),
+                _block(f"Example {n}", 50, 200, 500, 220),
+                _block(str(n), 280, 770, 300, 790),
+            ],
+        }
+        for n in (1, 2, 3)
+    ]
+
+    cleaned = remove_repeated_blocks(pages)
+
+    assert [[b["text"] for b in p["blocks"]] for p in cleaned] == [
+        ["Example 1"], ["Example 2"], ["Example 3"]
+    ]
+
+
+def test_heading_without_body_is_kept():
+    paragraphs = [
+        {"text": "1 Intro", "heading_level": 1, "source_pages": [1]},
+        {"text": "Body.", "heading_level": None, "source_pages": [1]},
+        {"text": "2 Key Takeaway", "heading_level": 1, "source_pages": [1]},
+    ]
+
+    chunks = create_chunks(group_by_sections(paragraphs))
+
+    assert chunks[-1]["text"] == "2 Key Takeaway"
+
+
+def test_one_bold_word_is_not_a_heading():
+    spans = [
+        {"text": "2. Press ", "flags": 0, "size": 11},
+        {"text": "OK", "flags": 16, "size": 11},
+    ]
+
+    assert get_heading_level("2. Press OK", spans, 11) is None
+
+
+def test_compound_word_keeps_hyphen():
+    assert clean_paragraph("state-of-\nthe-art") == "state-of-the-art"
+    assert clean_paragraph("infor-\nmation") == "information"
