@@ -23,7 +23,6 @@ def extract_text_by_page(pdf_path):
     try:
         with pymupdf.open(pdf_path) as document:
 
-            # Warn if PyMuPDF repaired the PDF
             if document.is_repaired:
                 warnings.warn(
                     "This PDF was damaged. PyMuPDF repaired it "
@@ -31,34 +30,67 @@ def extract_text_by_page(pdf_path):
                     UserWarning
                 )
 
-            # Reject password-protected PDFs
             if document.needs_pass:
                 raise ValueError(
                     "This PDF is password-protected. "
                     "Password-protected PDFs are not supported."
                 )
 
-            # Reject PDFs with zero pages
             if len(document) == 0:
                 raise ValueError("The PDF contains no pages.")
 
-            # Extract text page by page
             for page_number, page in enumerate(document, start=1):
 
-                text = page.get_text()
-
-                raw_blocks = page.get_text("blocks")
+                page_dict = page.get_text("dict")
 
                 blocks = []
+                page_text_blocks = []
 
-                for block in raw_blocks:
-                    x0, y0, x1, y1, block_text, *_ = block
+                for block in page_dict["blocks"]:
 
-                    if block_text.strip():
-                        blocks.append({
-                            "text": block_text,
-                            "bbox": (x0, y0, x1, y1)
+                    if block.get("type") != 0:
+                        continue
+
+                    block_text = "\n".join(
+                    "".join(span["text"] for span in line["spans"])
+                        for line in block["lines"]
+)
+
+                    if not block_text.strip():
+                        continue
+
+                    lines = []
+
+                    for line in block["lines"]:
+
+                        spans = [
+                            {
+                                "text": span["text"],
+                                "font": span["font"],
+                                "size": span["size"],
+                                "flags": span["flags"],
+                                "bbox": tuple(span["bbox"])
+                            }
+                            for span in line["spans"]
+                        ]
+
+                        lines.append({
+                            "text": "".join(
+                                span["text"] for span in line["spans"]
+                            ),
+                            "bbox": tuple(line["bbox"]),
+                            "spans": spans
+                        })
+
+                    blocks.append({
+                        "text": block_text,
+                        "bbox": tuple(block["bbox"]),
+                        "lines": lines
                     })
+
+                    page_text_blocks.append(block_text)
+
+                text = page.get_text()
 
                 page_data = {
                     "page_number": page_number,
@@ -74,7 +106,6 @@ def extract_text_by_page(pdf_path):
             "The PDF is invalid or corrupted."
         ) from error
 
-    # Reject PDFs without any extractable text
     if not any(page["text"].strip() for page in extracted_pages):
         raise ValueError(
             "No extractable text found. "

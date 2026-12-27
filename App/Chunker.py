@@ -2,6 +2,7 @@
 import re
 from collections import Counter
 from math import ceil
+from statistics import median
 
 
 MAX_HEADING_WORDS = 12
@@ -24,16 +25,13 @@ def count_words(text):
 
 
 def clean_paragraph(text):
-    # Fix words split by hyphenation at line endings
     text = re.sub(r"(?<=[a-z])-\n(?=[a-z])", "", text)
-
-    # Replace remaining line breaks with spaces
     text = re.sub(r"\s*\n\s*", " ", text)
-
     return re.sub(r"[ \t]+", " ", text).strip()
 
 
-def get_heading_level(text):
+def get_heading_level(text, spans=None, body_font_size=None):
+
     text = text.strip()
 
     if not text or "\n" in text:
@@ -50,48 +48,265 @@ def get_heading_level(text):
     if not match:
         return None
 
+    if spans is None:
+        return match.group(1).count(".") + 1
+
+    is_bold = any(
+        span["flags"] & 16
+        for span in spans
+    )
+
+    is_larger = (
+        body_font_size is not None
+        and any(
+            span["size"] >= body_font_size * 1.15
+            for span in spans
+        )
+    )
+
+    if not (is_bold or is_larger):
+        return None
+
     return match.group(1).count(".") + 1
 
 
+def get_body_font_size(blocks):
+
+    sizes = [
+        span["size"]
+        for block in blocks
+        for line in block.get("lines", [])
+        for span in line.get("spans", [])
+        if span["text"].strip()
+    ]
+
+    return median(sizes) if sizes else None
+
+
 # --------------------------------------------------
-# BLOCK EXTRACTION AND CLEANING
+# BLOCK EXTRACTION AND READING ORDER
 # --------------------------------------------------
+
+def detect_column_split(blocks):
+    """
+    Detect a consistent vertical gutter between two columns.
+
+    Conservative heuristic:
+    - Requires at least two blocks per column.
+    - Requires a meaningful horizontal gap.
+    - Rejects splits that leave very uneven column populations.
+
+    Returns the x-coordinate of the split, or None.
+    """
+
+    valid_blocks = [
+        block for block in blocks
+        if len(block.get("bbox", [])) >= 4
+    ]
+
+    if len(valid_blocks) < 4:
+        return None
+
+    min_x = min(block["bbox"][0] for block in valid_blocks)
+    max_x = max(block["bbox"][2] for block in valid_blocks)
+
+    content_width = max_x - min_x
+
+    if content_width <= 0:
+        return None
+
+    sorted_blocks = sorted(
+        valid_blocks,
+        key=lambda block: block["bbox"][0]
+    )
+
+    candidates = []
+
+    for i in range(len(sorted_blocks) - 1):
+
+        left_edge = sorted_blocks[i]["bbox"][2]
+        right_edge = sorted_blocks[i + 1]["bbox"][0]
+
+        gap = right_edge - left_edge
+
+        if gap < content_width * 0.10:
+            continue
+
+        split_x = (left_edge + right_edge) / 2
+
+        left_blocks = [
+            block for block in valid_blocks
+            if block["bbox"][2] <= split_x
+        ]
+
+        right_blocks = [
+            block for block in valid_blocks
+            if block["bbox"][0] >= split_x
+        ]
+
+        if len(left_blocks) < 2 or len(right_blocks) < 2:
+            continue
+
+        smaller_count = min(len(left_blocks), len(right_blocks))
+        larger_count = max(len(left_blocks), len(right_blocks))
+
+        if smaller_count / larger_count < 0.4:
+            continue
+
+        # Ensure the columns are spatially separated.
+        left_max = max(block["bbox"][2] for block in left_blocks)
+        right_min = min(block["bbox"][0] for block in right_blocks)
+
+        if right_min <= left_max:
+            continue
+
+        candidates.append({
+            "split_x": split_x,
+            "gap": gap
+        })
+
+    if not candidates:
+        return None
+
+    return max(
+        candidates,
+        key=lambda candidate: candidate["gap"]
+    )["split_x"]
+
 
 def get_page_blocks(page):
     """
     Return text blocks in reading order.
 
-    Requires blocks supplied by document_loader.py.
+    Single-column:
+        Top-to-bottom, then left-to-right.
+
+    Two-column:
+        Left column top-to-bottom,
+        followed by right column top-to-bottom.
+
+    Full-width blocks:
+        Kept in approximate vertical position.
     """
 
-    blocks = page.get("blocks", [])
+    blocks = [
+        block for block in page.get("blocks", [])
+        if len(block.get("bbox", [])) >= 4
+    ]
 
-    # Sort by vertical position, then horizontal position.
-    # Suitable for ordinary single-column PDFs.
-    return sorted(
-        blocks,
-        key=lambda block: (
-            block["bbox"][1],
-            block["bbox"][0]
+    if not blocks:
+        return []
+
+    split_x = detect_column_split(blocks)
+
+    if split_x is None:
+        return sorted(
+            blocks,
+            key=lambda block: (
+                block["bbox"][1],
+                block["bbox"][0]
+            )
         )
-    )
+
+    left_blocks = []
+    right_blocks = []
+    full_width_blocks = []
+
+    for block in blocks:
+
+        x0, y0, x1, y1 = block["bbox"]
+
+        if x1 <= split_x:
+            left_blocks.append(block)
+
+        elif x0 >= split_x:
+            right_blocks.append(block)
+
+        else:
+            full_width_blocks.append(block)
+
+    def vertical_sort(items):
+        return sorted(
+            items,
+            key=lambda block: (
+                block["bbox"][1],
+                block["bbox"][0]
+            )
+        )
+
+    left_blocks = vertical_sort(left_blocks)
+    right_blocks = vertical_sort(right_blocks)
+    full_width_blocks = vertical_sort(full_width_blocks)
+
+    # A full-width block is treated as a boundary between
+    # reading bands. This is a conservative approximation.
+    result = []
+    remaining_left = list(left_blocks)
+    remaining_right = list(right_blocks)
+
+    for full_block in full_width_blocks:
+
+        boundary_y = full_block["bbox"][1]
+
+        left_band = [
+            block for block in remaining_left
+            if block["bbox"][1] < boundary_y
+        ]
+
+        right_band = [
+            block for block in remaining_right
+            if block["bbox"][1] < boundary_y
+        ]
+
+        result.extend(left_band)
+        result.extend(right_band)
+
+        remaining_left = [
+            block for block in remaining_left
+            if block not in left_band
+        ]
+
+        remaining_right = [
+            block for block in remaining_right
+            if block not in right_band
+        ]
+
+        result.append(full_block)
+
+    result.extend(remaining_left)
+    result.extend(remaining_right)
+
+    return result
 
 
 def block_signature(text):
-    """
-    Normalize repeated page headers and page numbers.
-    """
-
     text = " ".join(text.split())
-    text = re.sub(r"\d+", "#", text)
-
     return text.lower()
 
 
+def count_embedding_tokens(text, section_name, tokenizer):
+
+    embedding_text = (
+        f"Section: {section_name}\nContent: {text}"
+        if section_name and section_name.strip()
+        else text
+    )
+
+    encoded = tokenizer(
+        embedding_text,
+        add_special_tokens=True,
+        truncation=False,
+        verbose=False
+    )
+
+    return len(encoded["input_ids"])
+
+
+# --------------------------------------------------
+# REPEATED BLOCK CLEANING
+# --------------------------------------------------
+
 def remove_repeated_blocks(pages, max_block_words=15):
-    """
-    Remove short blocks repeated across multiple pages.
-    """
 
     text_pages = [
         page for page in pages
@@ -143,7 +358,6 @@ def remove_repeated_blocks(pages, max_block_words=15):
 
             text = block["text"].strip()
 
-            # Remove page-number patterns
             if re.fullmatch(
                 r"Page\s+\d+\s+of\s+\d+",
                 text,
@@ -168,25 +382,46 @@ def remove_repeated_blocks(pages, max_block_words=15):
 # PARAGRAPH EXTRACTION
 # --------------------------------------------------
 
-def split_block(block_text):
-    """
-    Separate headings from body text inside a block.
-    """
+def split_block(block, body_font_size=None):
 
-    lines = normalize_text(block_text).splitlines()
+    if isinstance(block, dict):
+
+        line_data = [
+            (line["text"], line.get("spans", []))
+            for line in block.get("lines", [])
+        ]
+
+        if not line_data:
+            line_data = [
+                (line, None)
+                for line in normalize_text(
+                    block["text"]
+                ).splitlines()
+            ]
+
+    else:
+        line_data = [
+            (line, None)
+            for line in normalize_text(block).splitlines()
+        ]
 
     paragraphs = []
     current_lines = []
 
-    for line in lines:
+    for line, spans in line_data:
 
         line = line.strip()
 
         if not line:
             continue
 
-        # A standalone numbered heading starts a new unit.
-        if get_heading_level(line) is not None:
+        heading_level = get_heading_level(
+            line,
+            spans,
+            body_font_size
+        )
+
+        if heading_level is not None:
 
             if current_lines:
                 paragraphs.append({
@@ -200,7 +435,7 @@ def split_block(block_text):
 
             paragraphs.append({
                 "text": line,
-                "heading_level": get_heading_level(line)
+                "heading_level": heading_level
             })
 
         else:
@@ -222,9 +457,6 @@ def split_block(block_text):
 
 
 def should_merge_paragraphs(previous, current, current_page):
-    """
-    Decide whether a paragraph continues across pages.
-    """
 
     if current_page != previous["source_pages"][-1] + 1:
         return False
@@ -247,9 +479,6 @@ def should_merge_paragraphs(previous, current, current_page):
 
 
 def extract_paragraphs_with_pages(pages):
-    """
-    Convert page blocks into paragraphs with page metadata.
-    """
 
     paragraphs = []
 
@@ -260,9 +489,15 @@ def extract_paragraphs_with_pages(pages):
 
         page_number = page["page_number"]
 
-        for block in get_page_blocks(page):
+        blocks = get_page_blocks(page)
+        body_font_size = get_body_font_size(blocks)
 
-            units = split_block(block["text"])
+        for block in blocks:
+
+            units = split_block(
+                block,
+                body_font_size
+            )
 
             for unit in units:
 
@@ -285,9 +520,10 @@ def extract_paragraphs_with_pages(pages):
                         " " + paragraph["text"]
                     )
 
-                    paragraphs[-1]["source_pages"].append(
-                        page_number
-                    )
+                    if page_number not in paragraphs[-1]["source_pages"]:
+                        paragraphs[-1]["source_pages"].append(
+                            page_number
+                        )
 
                 else:
                     paragraphs.append(paragraph)
@@ -300,12 +536,8 @@ def extract_paragraphs_with_pages(pages):
 # --------------------------------------------------
 
 def group_by_sections(paragraphs):
-    """
-    Group paragraphs under hierarchical headings.
-    """
 
     sections = []
-
     heading_stack = []
 
     current = {
@@ -321,7 +553,7 @@ def group_by_sections(paragraphs):
             current["paragraphs"].append(paragraph)
             continue
 
-        if current["paragraphs"]:
+        if current["paragraphs"] or current["section"] != "General":
             sections.append(current)
 
         while (
@@ -341,7 +573,7 @@ def group_by_sections(paragraphs):
             "paragraphs": []
         }
 
-    if current["paragraphs"]:
+    if current["paragraphs"] or current["section"] != "General":
         sections.append(current)
 
     return sections
@@ -351,50 +583,118 @@ def group_by_sections(paragraphs):
 # PARAGRAPH SPLITTING
 # --------------------------------------------------
 
-def split_long_paragraph(paragraph, max_words):
-    """
-    Split oversized paragraphs at sentence boundaries.
-    Hard-split oversized individual sentences if necessary.
-    """
+def split_long_paragraph(
+    paragraph,
+    max_words,
+    tokenizer=None,
+    max_tokens=None,
+    section_name="General"
+):
 
     text = paragraph["text"]
 
-    if count_words(text) <= max_words:
-        return [paragraph]
+    if tokenizer is None:
 
-    sentences = re.split(
-        r"(?<=[.!?])\s+",
-        text
-    )
+        if count_words(text) <= max_words:
+            return [paragraph]
 
-    pieces = []
-    current = ""
+        sentences = re.split(
+            r"(?<=[.!?])\s+",
+            text
+        )
 
-    for sentence in sentences:
+        pieces = []
+        current = ""
 
-        words = sentence.split()
+        for sentence in sentences:
 
-        # Hard-split a sentence that exceeds the limit.
-        sentence_parts = [
-            " ".join(words[i:i + max_words])
-            for i in range(0, len(words), max_words)
-        ]
+            words = sentence.split()
 
-        for part in sentence_parts:
+            sentence_parts = [
+                " ".join(words[i:i + max_words])
+                for i in range(0, len(words), max_words)
+            ]
 
-            candidate = f"{current} {part}".strip()
+            for part in sentence_parts:
 
-            if count_words(candidate) <= max_words:
+                candidate = f"{current} {part}".strip()
+
+                if count_words(candidate) <= max_words:
+                    current = candidate
+
+                else:
+                    if current:
+                        pieces.append(current)
+
+                    current = part
+
+        if current:
+            pieces.append(current)
+
+    else:
+
+        if max_tokens is None or max_tokens <= 0:
+            raise ValueError(
+                "max_tokens must be positive when tokenizer is provided."
+            )
+
+        def fits(candidate):
+            return (
+                count_words(candidate) <= max_words
+                and count_embedding_tokens(
+                    candidate,
+                    section_name,
+                    tokenizer
+                ) <= max_tokens
+            )
+
+        sentences = re.split(
+            r"(?<=[.!?])\s+",
+            text
+        )
+
+        pieces = []
+        current = ""
+
+        for sentence in sentences:
+
+            candidate = f"{current} {sentence}".strip()
+
+            if fits(candidate):
                 current = candidate
+                continue
 
-            else:
-                if current:
-                    pieces.append(current)
+            if current:
+                pieces.append(current)
+                current = ""
 
-                current = part
+            if fits(sentence):
+                current = sentence
+                continue
 
-    if current:
-        pieces.append(current)
+            for word in sentence.split():
+
+                candidate = f"{current} {word}".strip()
+
+                if fits(candidate):
+                    current = candidate
+
+                else:
+
+                    if current:
+                        pieces.append(current)
+                        current = ""
+
+                    if not fits(word):
+                        raise ValueError(
+                            f"Individual word cannot fit within "
+                            f"the {max_tokens}-token embedding limit: {word}"
+                        )
+
+                    current = word
+
+        if current:
+            pieces.append(current)
 
     return [
         {
@@ -410,9 +710,6 @@ def split_long_paragraph(paragraph, max_words):
 # --------------------------------------------------
 
 def get_overlap_with_pages(parts, overlap_words):
-    """
-    Get the last N words and the pages they originated from.
-    """
 
     if overlap_words <= 0:
         return "", set()
@@ -448,7 +745,9 @@ def get_overlap_with_pages(parts, overlap_words):
 def create_chunks(
     sections,
     max_words=200,
-    overlap_words=30
+    overlap_words=30,
+    tokenizer=None,
+    max_tokens=None
 ):
 
     if (
@@ -461,10 +760,32 @@ def create_chunks(
             "0 <= overlap_words < max_words."
         )
 
-    # Reserve room for overlap.
+    if tokenizer is not None and (
+        not isinstance(max_tokens, int)
+        or isinstance(max_tokens, bool)
+        or max_tokens <= 0
+    ):
+        raise ValueError(
+            "A positive integer max_tokens is required with tokenizer."
+        )
+
     piece_limit = max_words - overlap_words
 
     chunks = []
+
+    def fits_limits(text, section_name):
+
+        if count_words(text) > max_words:
+            return False
+
+        if tokenizer is not None:
+            return count_embedding_tokens(
+                text,
+                section_name,
+                tokenizer
+            ) <= max_tokens
+
+        return True
 
     def add_chunk(parts, section_name):
 
@@ -477,6 +798,11 @@ def create_chunks(
         for part in parts:
             pages.update(part["source_pages"])
 
+        if not fits_limits(text, section_name):
+            raise ValueError(
+                "Attempted to create a chunk exceeding its size limit."
+            )
+
         chunks.append({
             "chunk_id": len(chunks) + 1,
             "text": text,
@@ -488,12 +814,16 @@ def create_chunks(
     for section in sections:
 
         current_parts = []
+        section_name = section["section"]
 
         for paragraph in section["paragraphs"]:
 
             pieces = split_long_paragraph(
                 paragraph,
-                piece_limit
+                piece_limit,
+                tokenizer=tokenizer,
+                max_tokens=max_tokens,
+                section_name=section_name
             )
 
             for piece in pieces:
@@ -509,17 +839,15 @@ def create_chunks(
                     else piece["text"]
                 )
 
-                if count_words(candidate) <= max_words:
-
+                if fits_limits(candidate, section_name):
                     current_parts.append(piece)
 
                 else:
 
                     if current_parts:
-
                         add_chunk(
                             current_parts,
-                            section["section"]
+                            section_name
                         )
 
                     overlap_text, overlap_pages = (
@@ -529,24 +857,43 @@ def create_chunks(
                         )
                     )
 
+                    overlap_list = overlap_text.split()
+
+                    while overlap_list:
+
+                        candidate_overlap = " ".join(overlap_list)
+
+                        candidate = (
+                            f"{candidate_overlap}\n\n{piece['text']}"
+                        )
+
+                        if fits_limits(candidate, section_name):
+                            break
+
+                        overlap_list.pop(0)
+
                     current_parts = []
 
-                    if overlap_text:
-
+                    if overlap_list:
                         current_parts.append({
-                            "text": overlap_text,
-                            "source_pages": sorted(
-                                overlap_pages
-                            )
+                            "text": " ".join(overlap_list),
+                            "source_pages": sorted(overlap_pages)
                         })
+
+                    if not fits_limits(
+                        piece["text"],
+                        section_name
+                    ):
+                        raise ValueError(
+                            "A chunk piece exceeds the embedding limit."
+                        )
 
                     current_parts.append(piece)
 
         if current_parts:
-
             add_chunk(
                 current_parts,
-                section["section"]
+                section_name
             )
 
     return chunks
@@ -559,7 +906,9 @@ def create_chunks(
 def chunk_pages(
     pages,
     max_words=200,
-    overlap_words=30
+    overlap_words=30,
+    tokenizer=None,
+    max_tokens=None
 ):
 
     pages = remove_repeated_blocks(pages)
@@ -575,5 +924,7 @@ def chunk_pages(
     return create_chunks(
         sections,
         max_words,
-        overlap_words
+        overlap_words,
+        tokenizer=tokenizer,
+        max_tokens=max_tokens
     )

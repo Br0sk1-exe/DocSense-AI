@@ -9,7 +9,6 @@ from App.embedder import (
 )
 
 from App.retriever import exact_search
-
 from App.document_manager import generate_document_id
 
 from App.vector_store import (
@@ -31,54 +30,189 @@ def main():
     pdf_path = "Data/sample.pdf"
     top_k = 3
 
-    # Manually labelled relevant chunks for our five test queries.
-    # These labels are based on our inspection of the sample PDF.
-
     queries = [
-        "How can a computer learn to predict exam results using past examples?",
+        "What role do labelled training examples play in supervised learning?",
         "How does an AI learn to make better decisions through rewards and penalties?",
         "How can we predict a numerical value using a straight-line equation?",
         "What's the difference between learning with labelled and unlabelled examples?",
         "How does a model gradually reduce its prediction error during training?"
     ]
 
+    # Relevance labels for the current sample PDF.
     relevant_chunk_ids = [
-        {6},
-        {8},
-        {10},
-        {9},
-        {10}
+        {2, 4, 6},
+        {8, 9},
+        {6, 10},
+        {6, 7, 9},
+        {10, 11, 13}
     ]
 
-    # 1. Extract PDF content
+    # --------------------------------------------------
+    # 0. INPUT VALIDATION
+    # --------------------------------------------------
+
+    if not pdf_path.strip():
+        raise ValueError("PDF path cannot be empty.")
+
+    if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
+        raise ValueError("top_k must be a positive integer.")
+
+    if not queries:
+        raise ValueError("At least one evaluation query is required.")
+
+    if any(not isinstance(query, str) or not query.strip() for query in queries):
+        raise ValueError("All evaluation queries must be non-empty strings.")
+
+    if len(queries) != len(relevant_chunk_ids):
+        raise ValueError(
+            "Every query must have a corresponding relevance-label set."
+        )
+
+    # --------------------------------------------------
+    # 1. EXTRACT PDF CONTENT
+    # --------------------------------------------------
+
     pages = extract_text_by_page(pdf_path)
+
+    if not pages:
+        raise ValueError("No pages were extracted from the PDF.")
 
     print(f"Extracted {len(pages)} pages.")
 
-    # 2. Generate document chunks
+    # --------------------------------------------------
+    # 2. LOAD EMBEDDING MODEL
+    # --------------------------------------------------
+
+    model = load_embedding_model()
+
+    print(f"Embedding model loaded: {model.device}")
+    print(f"Maximum sequence length: {model.max_seq_length}")
+
+    # --------------------------------------------------
+    # 3. GENERATE TOKEN-AWARE CHUNKS
+    # --------------------------------------------------
+
     chunks = chunk_pages(
         pages,
         max_words=200,
-        overlap_words=30
+        overlap_words=30,
+        tokenizer=model.tokenizer,
+        max_tokens=model.max_seq_length
     )
+
+    if not chunks:
+        raise ValueError("No chunks were generated from the PDF.")
 
     print(f"Generated {len(chunks)} chunks.")
 
-    # 3. Load embedding model
-    model = load_embedding_model()
+    # --------------------------------------------------
+    # 4. INSPECT GENERATED CHUNKS
+    # --------------------------------------------------
 
-    # 4. Generate document embeddings
+    print("\n" + "=" * 65)
+    print("ALL GENERATED CHUNKS")
+    print("=" * 65)
+
+    for chunk in chunks:
+
+        print(f"\nChunk ID: {chunk['chunk_id']}")
+        print(f"Section: {chunk['section']}")
+        print(f"Pages: {chunk['source_pages']}")
+        print("-" * 50)
+        print(chunk["text"])
+
+    # --------------------------------------------------
+    # 5. VERIFY TOKEN LIMITS
+    # --------------------------------------------------
+
+    embedding_texts = [
+        f"Section: {chunk['section']}\nContent: {chunk['text']}"
+        if chunk["section"] and chunk["section"].strip()
+        else chunk["text"]
+        for chunk in chunks
+    ]
+
+    token_counts = [
+        len(
+            model.tokenizer(
+                text,
+                add_special_tokens=True,
+                truncation=False,
+                verbose=False
+            )["input_ids"]
+        )
+        for text in embedding_texts
+    ]
+
+    exceeded_chunks = [
+        count for count in token_counts
+        if count > model.max_seq_length
+    ]
+
+    print(f"\nMaximum chunk token count: {max(token_counts)}")
+    print(f"Model token limit: {model.max_seq_length}")
+    print(f"Chunks exceeding limit: {len(exceeded_chunks)}")
+
+    if exceeded_chunks:
+        raise ValueError(
+            "Some chunks exceed the embedding model's token limit."
+        )
+
+    # --------------------------------------------------
+    # 6. GENERATE DOCUMENT EMBEDDINGS
+    # --------------------------------------------------
+
     valid_chunks, embeddings = embed_chunks(chunks, model)
 
-    print(f"Generated embeddings: {embeddings.shape}")
+    if not valid_chunks:
+        raise ValueError("No valid chunks were available for embedding.")
 
-    # 5. Initialize ChromaDB
-    client, collection = initialize_vector_store()
+    if embeddings is None or len(embeddings) == 0:
+        raise ValueError("Embedding generation returned no embeddings.")
 
-    # 6. Generate a unique document ID
+    if len(valid_chunks) != len(embeddings):
+        raise ValueError(
+            "Embedding count does not match the number of valid chunks."
+        )
+
+    print(f"\nGenerated embeddings: {embeddings.shape}")
+
+    # --------------------------------------------------
+    # 7. VALIDATE EVALUATION LABELS
+    # --------------------------------------------------
+
+    available_chunk_ids = {
+        chunk["chunk_id"]
+        for chunk in valid_chunks
+    }
+
+    for index, relevant_ids in enumerate(relevant_chunk_ids):
+
+        if not isinstance(relevant_ids, set) or not relevant_ids:
+            raise ValueError(
+                f"Invalid relevance labels for query {index + 1}."
+            )
+
+        missing_ids = relevant_ids - available_chunk_ids
+
+        if missing_ids:
+            raise ValueError(
+                f"Query {index + 1} references unavailable chunk IDs: "
+                f"{sorted(missing_ids)}"
+            )
+
+    # --------------------------------------------------
+    # 8. INITIALIZE CHROMADB
+    # --------------------------------------------------
+
+    _client, collection = initialize_vector_store()
+
+    # --------------------------------------------------
+    # 9. GENERATE DOCUMENT ID AND STORE CHUNKS
+    # --------------------------------------------------
+
     document_id = generate_document_id()
 
-    # 7. Store chunks and embeddings
     stored_count = add_chunks_to_vector_store(
         collection,
         valid_chunks,
@@ -86,14 +220,20 @@ def main():
         document_id
     )
 
+    if stored_count != len(valid_chunks):
+        raise ValueError(
+            f"Expected to store {len(valid_chunks)} chunks, "
+            f"but stored {stored_count}."
+        )
+
     print(f"Stored {stored_count} chunks in ChromaDB.")
 
-    # Evaluation records
+    # --------------------------------------------------
+    # 10. INITIALIZE EVALUATION STORAGE
+    # --------------------------------------------------
+
     numpy_results_per_query = []
     chroma_results_per_query = []
-
-    numpy_reciprocal_ranks = []
-    chroma_reciprocal_ranks = []
 
     numpy_precisions = []
     chroma_precisions = []
@@ -105,17 +245,22 @@ def main():
     fidelity_precisions = []
     fidelity_reciprocal_ranks = []
 
-    # 8. Evaluate all queries
+    # --------------------------------------------------
+    # 11. EVALUATE ALL QUERIES
+    # --------------------------------------------------
+
     for query, relevant_ids in zip(queries, relevant_chunk_ids):
 
         print("\n" + "=" * 65)
         print(f"QUERY: {query}")
         print("=" * 65)
 
-        # Generate query embedding once
         query_embedding = embed_query(query, model)
 
-        # NumPy exact retrieval
+        # ----------------------------------------------
+        # NUMPY EXACT RETRIEVAL
+        # ----------------------------------------------
+
         exact_results = exact_search(
             query_embedding,
             embeddings,
@@ -123,7 +268,10 @@ def main():
             top_k=top_k
         )
 
-        # ChromaDB retrieval
+        # ----------------------------------------------
+        # CHROMADB RETRIEVAL
+        # ----------------------------------------------
+
         chroma_results = query_chunks(
             collection,
             query_embedding,
@@ -131,7 +279,6 @@ def main():
             document_id=document_id
         )
 
-        # Extract chunk IDs
         exact_ids = [
             result["chunk"]["chunk_id"]
             for result in exact_results
@@ -145,7 +292,9 @@ def main():
         numpy_results_per_query.append(exact_ids)
         chroma_results_per_query.append(chroma_ids)
 
-        # 9. Semantic retrieval quality
+        # ----------------------------------------------
+        # SEMANTIC RETRIEVAL QUALITY
+        # ----------------------------------------------
 
         numpy_recall = recall_at_k(
             sorted(relevant_ids),
@@ -187,10 +336,9 @@ def main():
         numpy_precisions.append(numpy_precision)
         chroma_precisions.append(chroma_precision)
 
-        numpy_reciprocal_ranks.append(numpy_rr)
-        chroma_reciprocal_ranks.append(chroma_rr)
-
-        # 10. ANN fidelity: ChromaDB vs NumPy
+        # ----------------------------------------------
+        # ANN FIDELITY
+        # ----------------------------------------------
 
         fidelity_recall = recall_at_k(
             exact_ids,
@@ -213,7 +361,9 @@ def main():
         fidelity_precisions.append(fidelity_precision)
         fidelity_reciprocal_ranks.append(fidelity_rr)
 
-        # 11. Display retrieval results
+        # ----------------------------------------------
+        # DISPLAY RETRIEVAL RESULTS
+        # ----------------------------------------------
 
         for method, results in [
             ("NUMPY EXACT SEARCH", exact_results),
@@ -236,7 +386,10 @@ def main():
                 print("-" * 50)
                 print(chunk["text"])
 
-        # Display per-query evaluation
+        # ----------------------------------------------
+        # PER-QUERY METRICS
+        # ----------------------------------------------
+
         print("\nSEMANTIC RETRIEVAL METRICS")
 
         print(
@@ -259,7 +412,9 @@ def main():
             f"RR={fidelity_rr:.3f}"
         )
 
-    # 12. Aggregate evaluation
+    # --------------------------------------------------
+    # 12. AGGREGATE EVALUATION
+    # --------------------------------------------------
 
     print("\n" + "=" * 65)
     print("FINAL EVALUATION SUMMARY")
@@ -320,5 +475,6 @@ if __name__ == "__main__":
     try:
         main()
 
-    except (FileNotFoundError, ValueError, TypeError) as error:
-        print(f"Processing failed: {error}")
+    except Exception:
+        print("\nUnexpected pipeline failure. Full traceback:")
+        raise

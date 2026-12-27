@@ -1,9 +1,11 @@
 
 from App.Chunker import (
+    chunk_pages,
     extract_paragraphs_with_pages,
     split_long_paragraph,
     get_overlap_with_pages,
-    create_chunks,
+    create_chunks, get_page_blocks,
+    detect_column_split
 )
 
 
@@ -200,3 +202,153 @@ def test_chunk_overlap():
 
     assert chunks[0]["source_pages"] == [1]
     assert chunks[1]["source_pages"] == [1, 2]
+
+def test_numbered_list_items_are_preserved_as_content():
+    pages = [
+        {
+            "page_number": 1,
+            "has_text": True,
+            "blocks": [
+                {
+                    "text": "1. What is Machine Learning?",
+                    "bbox": (0, 0, 200, 20),
+                    "lines": [{
+                        "text": "1. What is Machine Learning?",
+                        "bbox": (0, 0, 200, 20),
+                        "spans": [{
+                            "text": "1. What is Machine Learning?",
+                            "font": "Helvetica",
+                            "size": 10,
+                            "flags": 0,
+                            "bbox": (0, 0, 200, 20)
+                        }]
+                    }]
+                },
+                {
+                    "text": "1 Supervised: labelled data; learns to predict.",
+                    "bbox": (0, 30, 300, 50),
+                    "lines": [{
+                        "text": "1 Supervised: labelled data; learns to predict.",
+                        "bbox": (0, 30, 300, 50),
+                        "spans": [{
+                            "text": "1 Supervised: labelled data; learns to predict.",
+                            "font": "Helvetica",
+                            "size": 10,
+                            "flags": 0,
+                            "bbox": (0, 30, 300, 50)
+                        }]
+                    }]
+                }
+            ]
+        }
+    ]
+
+    chunks = chunk_pages(pages)
+    all_text = " ".join(chunk["text"] for chunk in chunks)
+
+    assert "1 Supervised: labelled data; learns to predict." in all_text
+
+# Helper: create synthetic PDF layout blocks
+def make_layout_block(text, x0, y0, x1, y1):
+    return {
+        "text": text,
+        "bbox": (x0, y0, x1, y1)
+    }
+
+
+# 12. Single-column pages should remain top-to-bottom
+def test_single_column_reading_order():
+    blocks = [
+        make_layout_block("Third paragraph", 50, 200, 450, 230),
+        make_layout_block("First paragraph", 50, 50, 450, 80),
+        make_layout_block("Second paragraph", 50, 120, 450, 150),
+    ]
+
+    page = {"blocks": blocks}
+
+    result = get_page_blocks(page)
+
+    assert [b["text"] for b in result] == [
+        "First paragraph",
+        "Second paragraph",
+        "Third paragraph",
+    ]
+
+
+# 13. Two-column pages should read the complete left column first
+def test_two_column_reading_order():
+    blocks = [
+        make_layout_block("Right paragraph 2", 550, 150, 950, 180),
+        make_layout_block("Left paragraph 2", 50, 150, 450, 180),
+        make_layout_block("Right paragraph 1", 550, 50, 950, 80),
+        make_layout_block("Left paragraph 1", 50, 50, 450, 80),
+    ]
+
+    page = {"blocks": blocks}
+
+    result = get_page_blocks(page)
+
+    assert detect_column_split(blocks) is not None
+
+    assert [b["text"] for b in result] == [
+        "Left paragraph 1",
+        "Left paragraph 2",
+        "Right paragraph 1",
+        "Right paragraph 2",
+    ]
+
+
+# 14. Full-width heading should separate reading bands
+def test_full_width_heading_reading_order():
+    blocks = [
+        make_layout_block("Left upper 1", 50, 30, 450, 60),
+        make_layout_block("Right upper 1", 550, 30, 950, 60),
+        make_layout_block("Left upper 2", 50, 70, 450, 90),
+        make_layout_block("Right upper 2", 550, 70, 950, 90),
+
+        make_layout_block("Full-width heading", 50, 110, 950, 140),
+
+        make_layout_block("Left lower 1", 50, 160, 450, 190),
+        make_layout_block("Right lower 1", 550, 160, 950, 190),
+        make_layout_block("Left lower 2", 50, 200, 450, 230),
+        make_layout_block("Right lower 2", 550, 200, 950, 230),
+    ]
+
+    page = {"blocks": blocks}
+
+    result = get_page_blocks(page)
+
+    assert [b["text"] for b in result] == [
+        "Left upper 1",
+        "Left upper 2",
+        "Right upper 1",
+        "Right upper 2",
+        "Full-width heading",
+        "Left lower 1",
+        "Left lower 2",
+        "Right lower 1",
+        "Right lower 2",
+    ]
+
+
+# 15. Overlapping columns should trigger safe fallback
+def test_unreliable_gutter_uses_single_column_fallback():
+    blocks = [
+        make_layout_block("Lower left", 50, 150, 500, 180),
+        make_layout_block("Upper right", 480, 50, 950, 80),
+        make_layout_block("Upper left", 50, 50, 500, 80),
+        make_layout_block("Lower right", 480, 150, 950, 180),
+    ]
+
+    page = {"blocks": blocks}
+
+    assert detect_column_split(blocks) is None
+
+    result = get_page_blocks(page)
+
+    assert [b["text"] for b in result] == [
+        "Upper left",
+        "Upper right",
+        "Lower left",
+        "Lower right",
+    ]
