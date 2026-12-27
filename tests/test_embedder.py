@@ -4,6 +4,7 @@ import pytest
 import torch
 from App.embedder import embed_chunks
 from unittest.mock import MagicMock, patch
+from App.embedder import load_embedding_model
 
 from App.embedder import (
     load_embedding_model,
@@ -268,3 +269,259 @@ def test_embed_chunks_rejects_all_empty_chunks(mock_model):
 
     with pytest.raises(ValueError):
         embed_chunks(chunks, mock_model)
+
+from unittest.mock import MagicMock, patch
+from App.embedder import embed_query
+
+
+def test_embed_query_rejects_non_string():
+    model = MagicMock()
+
+    with pytest.raises(TypeError, match="query must be a string"):
+        embed_query(123, model)
+
+
+def test_embed_query_rejects_empty_string():
+    model = MagicMock()
+
+    with pytest.raises(ValueError, match="query cannot be empty"):
+        embed_query("", model)
+
+
+def test_embed_query_rejects_whitespace():
+    model = MagicMock()
+
+    with pytest.raises(ValueError, match="query cannot be empty"):
+        embed_query("   ", model)
+
+
+def test_embed_query_does_not_call_model_for_invalid_query():
+    model = MagicMock()
+
+    with pytest.raises(ValueError):
+        embed_query("", model)
+
+    model.encode.assert_not_called()
+
+
+@patch("App.embedder.generate_embeddings")
+def test_embed_query_calls_generate_embeddings(mock_generate):
+    expected_embedding = np.ones((1, 384), dtype=np.float32)
+    mock_generate.return_value = expected_embedding
+
+    model = MagicMock()
+
+    result = embed_query("What is machine learning?", model)
+
+    mock_generate.assert_called_once_with(
+        "What is machine learning?",
+        model
+    )
+
+    np.testing.assert_array_equal(result, expected_embedding)
+
+
+def test_embed_query_does_not_modify_original_query():
+    query = "  What is machine learning?  "
+    model = MagicMock()
+
+    expected_embedding = np.ones((1, 384), dtype=np.float32)
+
+    with patch(
+        "App.embedder.generate_embeddings",
+        return_value=expected_embedding
+    ):
+        embed_query(query, model)
+
+    assert query == "  What is machine learning?  "
+
+@pytest.fixture(scope="module")
+def embedding_model():
+    return load_embedding_model()
+
+@pytest.mark.integration
+def test_embed_query_returns_correct_shape(embedding_model):
+    query = "How does supervised learning work?"
+
+    embedding = embed_query(query, embedding_model)
+
+    assert isinstance(embedding, np.ndarray)
+    assert embedding.shape == (1, 384)
+
+
+@pytest.mark.integration
+def test_embed_query_returns_normalized_embedding(embedding_model):
+    query = "How does supervised learning work?"
+
+    embedding = embed_query(query, embedding_model)
+
+    norm = np.linalg.norm(embedding)
+
+    assert np.isclose(norm, 1.0, atol=1e-5)
+
+def test_embed_chunks_includes_section_context(monkeypatch):
+    chunks = [
+        {
+            "chunk_id": 1,
+            "text": "Supervised learning uses labelled data.",
+            "section": "Machine Learning > Supervised Learning",
+            "source_pages": [2],
+            "word_count": 6
+        }
+    ]
+
+    expected_texts = [
+        (
+            "Section: Machine Learning > Supervised Learning\n"
+            "Content: Supervised learning uses labelled data."
+        )
+    ]
+
+    captured = {}
+
+    def mock_generate_embeddings(texts, model, batch_size=32):
+        captured["texts"] = texts
+        return np.ones((1, 384), dtype=np.float32)
+
+    monkeypatch.setattr(
+        "App.embedder.generate_embeddings",
+        mock_generate_embeddings
+    )
+
+    valid_chunks, embeddings = embed_chunks(
+        chunks,
+        model="mock_model"
+    )
+
+    assert captured["texts"] == expected_texts
+    assert valid_chunks == chunks
+    assert embeddings.shape == (1, 384)
+
+
+def test_embed_chunks_preserves_original_chunk_text(monkeypatch):
+    chunks = [
+        {
+            "chunk_id": 1,
+            "text": "Original document content.",
+            "section": "Chapter 1 > Introduction",
+            "source_pages": [1],
+            "word_count": 3
+        }
+    ]
+
+    def mock_generate_embeddings(texts, model, batch_size=32):
+        return np.ones((1, 384), dtype=np.float32)
+
+    monkeypatch.setattr(
+        "App.embedder.generate_embeddings",
+        mock_generate_embeddings
+    )
+
+    valid_chunks, _ = embed_chunks(chunks, model="mock_model")
+
+    assert valid_chunks[0]["text"] == "Original document content."
+
+
+def test_embed_chunks_does_not_modify_original_chunks(monkeypatch):
+    chunks = [
+        {
+            "chunk_id": 1,
+            "text": "Some document content.",
+            "section": "Chapter 1 > Introduction",
+            "source_pages": [1],
+            "word_count": 3
+        }
+    ]
+
+    original_chunks = [
+        chunk.copy() for chunk in chunks
+    ]
+
+    def mock_generate_embeddings(texts, model, batch_size=32):
+        return np.ones((1, 384), dtype=np.float32)
+
+    monkeypatch.setattr(
+        "App.embedder.generate_embeddings",
+        mock_generate_embeddings
+    )
+
+    embed_chunks(chunks, model="mock_model")
+
+    assert chunks == original_chunks
+
+
+def test_embed_chunks_preserves_embedding_order(monkeypatch):
+    chunks = [
+        {
+            "chunk_id": 1,
+            "text": "First chunk.",
+            "section": "Chapter 1",
+            "source_pages": [1],
+            "word_count": 2
+        },
+        {
+            "chunk_id": 2,
+            "text": "Second chunk.",
+            "section": "Chapter 2",
+            "source_pages": [2],
+            "word_count": 2
+        }
+    ]
+
+    captured = {}
+
+    def mock_generate_embeddings(texts, model, batch_size=32):
+        captured["texts"] = texts
+
+        return np.array([
+            np.full(384, 1.0),
+            np.full(384, 2.0)
+        ], dtype=np.float32)
+
+    monkeypatch.setattr(
+        "App.embedder.generate_embeddings",
+        mock_generate_embeddings
+    )
+
+    valid_chunks, embeddings = embed_chunks(
+        chunks,
+        model="mock_model"
+    )
+
+    assert [chunk["chunk_id"] for chunk in valid_chunks] == [1, 2]
+
+    assert captured["texts"][0].startswith("Section: Chapter 1")
+    assert captured["texts"][1].startswith("Section: Chapter 2")
+
+    assert np.all(embeddings[0] == 1.0)
+    assert np.all(embeddings[1] == 2.0)
+def test_embed_chunks_handles_missing_section(monkeypatch):
+    chunks = [
+        {
+            "chunk_id": 1,
+            "text": "Machine learning is fascinating."
+        }
+    ]
+
+    captured = {}
+
+    def mock_generate_embeddings(texts, model, batch_size=32):
+        captured["texts"] = texts
+        return np.ones((1, 384), dtype=np.float32)
+
+    monkeypatch.setattr(
+        "App.embedder.generate_embeddings",
+        mock_generate_embeddings
+    )
+
+    valid_chunks, embeddings = embed_chunks(
+        chunks,
+        model="mock_model"
+    )
+
+    assert captured["texts"] == [
+        "Machine learning is fascinating."
+    ]
+
+    assert valid_chunks == chunks
+    assert embeddings.shape == (1, 384)

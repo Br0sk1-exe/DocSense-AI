@@ -1,7 +1,8 @@
 import chromadb
 import pytest
-
+import uuid
 from App.vector_store import (
+    add_chunks_to_vector_store,
     initialize_vector_store,
     COLLECTION_NAME
 )
@@ -444,3 +445,399 @@ def test_add_chunks_rejects_existing_ids(
 
     assert collection.count() == 2
     assert updated["documents"] == original["documents"]
+
+import chromadb
+import numpy as np
+import pytest
+
+from App.vector_store import query_chunks
+
+@pytest.fixture
+def query_test_collection():
+    client = chromadb.EphemeralClient()
+
+    collection = client.create_collection(
+        name=f"query_test_collection_{uuid.uuid4().hex}",
+        metadata={"hnsw:space": "cosine"}
+    )
+
+    # Keep your existing embeddings and collection.add() code here.
+
+    
+
+    embeddings = np.zeros((4, 384), dtype=np.float32)
+
+    embeddings[0, :2] = [1.0, 0.0]
+    embeddings[1, :2] = [0.8, 0.6]
+    embeddings[2, :2] = [0.0, 1.0]
+    embeddings[3, :2] = [-1.0, 0.0]
+
+    collection.add(
+        ids=[
+            "UUID_A_0",
+            "UUID_A_1",
+            "UUID_A_2",
+            "UUID_B_0"
+        ],
+        embeddings=embeddings.tolist(),
+        documents=[
+            "Supervised learning uses labelled data.",
+            "Supervised learning maps inputs to outputs.",
+            "Reinforcement learning uses rewards.",
+            "Unrelated document content."
+        ],
+        metadatas=[
+            {
+                "document_id": "UUID_A",
+                "chunk_id": 0,
+                "section": "Supervised Learning",
+                "source_pages": [1],
+                "word_count": 7
+            },
+            {
+                "document_id": "UUID_A",
+                "chunk_id": 1,
+                "section": "Supervised Learning",
+                "source_pages": [2],
+                "word_count": 8
+            },
+            {
+                "document_id": "UUID_A",
+                "chunk_id": 2,
+                "section": "Reinforcement Learning",
+                "source_pages": [3],
+                "word_count": 6
+            },
+            {
+                "document_id": "UUID_B",
+                "chunk_id": 0,
+                "section": "Other Topic",
+                "source_pages": [1],
+                "word_count": 4
+            }
+        ]
+    )
+
+    return collection
+
+def test_query_chunks_returns_top_k_results(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=2
+    )
+
+    assert len(results) == 2
+
+def test_query_chunks_returns_correct_ranking(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=3
+    )
+
+    retrieved_ids = [
+        result["chunk"]["chunk_id"]
+        for result in results
+    ]
+
+    assert retrieved_ids == [0, 1, 2]
+
+def test_query_chunks_returns_correct_scores(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=3
+    )
+
+    scores = [
+        result["score"]
+        for result in results
+    ]
+
+    assert np.allclose(scores, [1.0, 0.8, 0.0], atol=1e-5)
+
+def test_query_chunks_returns_correct_metadata(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=1
+    )
+
+    chunk = results[0]["chunk"]
+
+    assert chunk["chunk_id"] == 0
+    assert chunk["document_id"] == "UUID_A"
+    assert chunk["section"] == "Supervised Learning"
+    assert chunk["source_pages"] == [1]
+    assert chunk["word_count"] == 7
+
+def test_query_chunks_returns_correct_text(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=1
+    )
+
+    assert results[0]["chunk"]["text"] == (
+        "Supervised learning uses labelled data."
+    )
+def test_query_chunks_filters_by_document_id(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=4,
+        document_id="UUID_A"
+    )
+
+    assert len(results) == 3
+
+    assert all(
+        result["chunk"]["document_id"] == "UUID_A"
+        for result in results
+    )
+def test_query_chunks_returns_available_results(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=10,
+        document_id="UUID_A"
+    )
+
+    assert len(results) == 3
+
+def test_query_chunks_searches_all_documents(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    results = query_chunks(
+        query_test_collection,
+        query,
+        top_k=4
+    )
+
+    assert len(results) == 4
+
+    document_ids = {
+        result["chunk"]["document_id"]
+        for result in results
+    }
+
+    assert document_ids == {"UUID_A", "UUID_B"}
+
+@pytest.mark.parametrize("top_k", [0, -1])
+def test_query_chunks_rejects_invalid_top_k(
+    query_test_collection,
+    top_k
+):
+    query = np.ones((1, 384), dtype=np.float32)
+    query /= np.linalg.norm(query)
+
+    with pytest.raises(ValueError, match="top_k"):
+        query_chunks(
+            query_test_collection,
+            query,
+            top_k=top_k
+        )
+
+def test_query_chunks_rejects_non_string_document_id(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    with pytest.raises(TypeError, match="document_id"):
+        query_chunks(
+            query_test_collection,
+            query,
+            document_id=123
+        )
+
+
+def test_query_chunks_rejects_empty_document_id(query_test_collection):
+    query = np.zeros((1, 384), dtype=np.float32)
+    query[0, 0] = 1.0
+
+    with pytest.raises(ValueError, match="document_id"):
+        query_chunks(
+            query_test_collection,
+            query,
+            document_id=" "
+        )
+
+def test_query_chunks_rejects_non_numpy_query(query_test_collection):
+    with pytest.raises(TypeError, match="NumPy array"):
+        query_chunks(
+            query_test_collection,
+            [[1.0] * 384]
+        )
+
+def test_query_chunks_rejects_wrong_query_shape(query_test_collection):
+    query = np.ones(384, dtype=np.float32)
+    query /= np.linalg.norm(query)
+
+    with pytest.raises(ValueError, match="2D"):
+        query_chunks(query_test_collection, query)
+
+
+def test_query_chunks_rejects_multiple_queries(query_test_collection):
+    query = np.ones((2, 384), dtype=np.float32)
+    query /= np.linalg.norm(query, axis=1, keepdims=True)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        query_chunks(query_test_collection, query)
+
+
+def test_query_chunks_rejects_wrong_embedding_dimension(query_test_collection):
+    query = np.ones((1, 128), dtype=np.float32)
+    query /= np.linalg.norm(query)
+
+    with pytest.raises(ValueError, match="dimensions"):
+        query_chunks(query_test_collection, query)
+
+@pytest.mark.parametrize("invalid_value", [np.nan, np.inf, -np.inf])
+def test_query_chunks_rejects_non_finite_values(
+    query_test_collection,
+    invalid_value
+):
+    query = np.ones((1, 384), dtype=np.float32)
+    query /= np.linalg.norm(query)
+
+    query[0, 0] = invalid_value
+
+    with pytest.raises(ValueError, match="non-finite"):
+        query_chunks(query_test_collection, query)
+
+def test_query_chunks_rejects_unnormalized_query(query_test_collection):
+    query = np.ones((1, 384), dtype=np.float32)
+
+    with pytest.raises(ValueError, match="L2-normalized"):
+        query_chunks(query_test_collection, query)
+from App.vector_store import delete_document_chunks
+
+def test_delete_document_chunks_removes_records(collection):
+    chunks = [
+        {
+            "chunk_id": 0,
+            "text": "First chunk",
+            "section": "Introduction",
+            "source_pages": [1],
+            "word_count": 2
+        },
+        {
+            "chunk_id": 1,
+            "text": "Second chunk",
+            "section": "Introduction",
+            "source_pages": [1],
+            "word_count": 2
+        }
+    ]
+
+    embeddings = np.array([
+        [1.0] + [0.0] * 383,
+        [0.0, 1.0] + [0.0] * 382
+    ])
+
+    add_chunks_to_vector_store(
+        collection, chunks, embeddings, "doc_A"
+    )
+
+    deleted_count = delete_document_chunks(
+        collection, "doc_A"
+    )
+
+    assert deleted_count == 2
+    assert collection.count() == 0
+
+
+def test_delete_document_chunks_preserves_other_documents(collection):
+    chunks = [
+        {
+            "chunk_id": 0,
+            "text": "First chunk",
+            "section": "Introduction",
+            "source_pages": [1],
+            "word_count": 2
+        }
+    ]
+
+    embeddings = np.array([
+        [1.0] + [0.0] * 383
+    ])
+
+    add_chunks_to_vector_store(
+        collection, chunks, embeddings, "doc_A"
+    )
+
+    add_chunks_to_vector_store(
+        collection, chunks, embeddings, "doc_B"
+    )
+
+    deleted_count = delete_document_chunks(
+        collection, "doc_A"
+    )
+
+    remaining = collection.get(include=["metadatas"])
+
+    assert deleted_count == 1
+    assert len(remaining["ids"]) == 1
+    assert remaining["metadatas"][0]["document_id"] == "doc_B"
+
+
+def test_delete_document_chunks_returns_zero_if_not_found(collection):
+    assert delete_document_chunks(collection, "missing_doc") == 0
+
+
+def test_delete_document_chunks_rejects_invalid_document_id(collection):
+    with pytest.raises(TypeError):
+        delete_document_chunks(collection, 123)
+
+    with pytest.raises(ValueError):
+        delete_document_chunks(collection, "")
+
+
+def test_delete_document_chunks_persists_deletion(collection):
+    chunks = [
+        {
+            "chunk_id": 0,
+            "text": "First chunk",
+            "section": "Introduction",
+            "source_pages": [1],
+            "word_count": 2
+        }
+    ]
+
+    embeddings = np.array([
+        [1.0] + [0.0] * 383
+    ])
+
+    add_chunks_to_vector_store(
+        collection, chunks, embeddings, "doc_A"
+    )
+
+    delete_document_chunks(collection, "doc_A")
+
+    # Query the collection again to verify deletion
+    assert collection.get(
+        where={"document_id": "doc_A"},
+        include=[]
+    )["ids"] == []

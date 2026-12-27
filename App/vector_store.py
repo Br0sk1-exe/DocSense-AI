@@ -261,3 +261,158 @@ def add_chunks_to_vector_store(
 
     return len(chunks)
 
+
+def query_chunks(
+    collection,
+    query_embedding,
+    top_k=3,
+    document_id=None
+):
+    """
+    Retrieve the most relevant chunks from ChromaDB.
+
+    Args:
+        collection: ChromaDB collection.
+        query_embedding: Normalized NumPy array of shape (1, 384).
+        top_k: Maximum number of chunks to retrieve.
+        document_id: Optional document ID filter.
+
+    Returns:
+        A list of dictionaries containing chunk metadata
+        and cosine similarity scores.
+    """
+
+    # 1. Validate top_k
+    if (
+        not isinstance(top_k, int)
+        or isinstance(top_k, bool)
+    ):
+        raise TypeError("top_k must be an integer.")
+
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
+
+    # 2. Validate document_id
+    if document_id is not None:
+        if not isinstance(document_id, str):
+            raise TypeError("document_id must be a string.")
+
+        if not document_id.strip():
+            raise ValueError("document_id cannot be empty.")
+
+    # 3. Validate query embedding
+    if not isinstance(query_embedding, np.ndarray):
+        raise TypeError(
+            "query_embedding must be a NumPy array."
+        )
+
+    if query_embedding.ndim != 2:
+        raise ValueError(
+            "query_embedding must be a 2D array."
+        )
+
+    if query_embedding.shape[0] != 1:
+        raise ValueError(
+            "query_embedding must contain exactly one query."
+        )
+
+    if query_embedding.shape[1] != EMBEDDING_DIMENSION:
+        raise ValueError(
+            f"Query embedding must have "
+            f"{EMBEDDING_DIMENSION} dimensions."
+        )
+
+    if not np.isfinite(query_embedding).all():
+        raise ValueError(
+            "query_embedding contains non-finite values."
+        )
+
+    # 4. Validate normalization
+    query_norm = np.linalg.norm(query_embedding)
+
+    if not np.isclose(query_norm, 1.0, atol=1e-5):
+        raise ValueError(
+            "query_embedding must be L2-normalized."
+        )
+
+    # 5. Prepare metadata filter
+    where = None
+
+    if document_id is not None:
+        where = {"document_id": document_id}
+
+    # 6. Perform similarity search
+    search_results = collection.query(
+        query_embeddings=query_embedding.tolist(),
+        n_results=top_k,
+        where=where,
+        include=[
+            "documents",
+            "metadatas",
+            "distances"
+        ]
+    )
+
+    # 7. Extract results for our single query
+    ids = search_results["ids"][0]
+    documents = search_results["documents"][0]
+    metadatas = search_results["metadatas"][0]
+    distances = search_results["distances"][0]
+
+    # 8. Format results
+    retrieved_chunks = []
+
+    for record_id, text, metadata, distance in zip(
+        ids,
+        documents,
+        metadatas,
+        distances
+    ):
+
+        chunk = {
+            "chunk_id": metadata["chunk_id"],
+            "document_id": metadata["document_id"],
+            "text": text,
+            "section": metadata["section"],
+            "source_pages": metadata["source_pages"],
+            "word_count": metadata["word_count"]
+        }
+
+        similarity_score = float(1 - distance)
+
+        retrieved_chunks.append({
+            "chunk": chunk,
+            "score": similarity_score
+        })
+
+    return retrieved_chunks
+
+def delete_document_chunks(collection, document_id):
+    """
+    Delete all chunks belonging to a specific document.
+
+    Returns:
+        Number of records deleted.
+    """
+
+    if not isinstance(document_id, str):
+        raise TypeError("document_id must be a string.")
+
+    if not document_id.strip():
+        raise ValueError("document_id cannot be empty.")
+
+    # Find all records belonging to this document
+    existing_records = collection.get(
+        where={"document_id": document_id},
+        include=[]
+    )
+
+    record_ids = existing_records["ids"]
+
+    if not record_ids:
+        return 0
+
+    # Delete the records
+    collection.delete(ids=record_ids)
+
+    return len(record_ids)

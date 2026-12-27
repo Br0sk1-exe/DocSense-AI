@@ -126,13 +126,40 @@ def embed_chunks(chunks, model, batch_size=32):
     if not valid_chunks:
         raise ValueError("No chunks contain valid text.")
 
-    texts = [chunk["text"] for chunk in valid_chunks]
+    embedding_texts = [
+    (
+        f"Section: {chunk['section']}\n"
+        f"Content: {chunk['text']}"
+        if chunk.get("section") and chunk["section"].strip()
+        else chunk["text"]
+    )
+    for chunk in valid_chunks
+    ]
 
-    # Generate embeddings
     embeddings = generate_embeddings(
-        texts,
+        embedding_texts,
         model,
         batch_size=batch_size
-    )
+)
 
     return valid_chunks, embeddings
+
+def embed_query(query, model):
+    """
+    Generate an embedding for a single user query.
+
+    Returns:
+        A normalized NumPy array with shape (1, 384).
+    """
+
+    if not isinstance(query, str):
+        raise TypeError("query must be a string.")
+
+    if not query.strip():
+        raise ValueError("query cannot be empty.")
+
+    return generate_embeddings(
+        query,
+        model
+    )
+
