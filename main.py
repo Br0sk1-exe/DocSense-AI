@@ -30,12 +30,12 @@ def main():
 
     # Relevance labels for the current sample PDF.
     relevant_chunk_ids = [
-        {2, 4, 6},
-        {8, 9},
-        {6, 10},
-        {6, 7, 9},
-        {10, 11, 13}
-    ]
+    {4, 6},
+    {8},
+    {10},
+    {6, 7, 9},
+    {10, 11}
+]
 
     # --------------------------------------------------
     # 0. INPUT VALIDATION
